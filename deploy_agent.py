@@ -178,6 +178,12 @@ async def _generate_with_retry(
             print(f"\n--- Generation failed on attempt {attempt}/{max_retries} ---")
             import traceback as _tb
             print(_tb.format_exc())
+            # Every retry re-sends (and re-bills) the whole prompt: stop on errors that will not go away.
+            from utils.openai_generator import is_retryable_http_error
+            if not is_retryable_http_error(e):
+                print("--- Non-retryable HTTP error, giving up ---")
+                break
+            await asyncio.sleep(min(2 ** attempt, 60))
 
         finally:
             try:

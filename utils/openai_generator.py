@@ -3,6 +3,7 @@ OpenAI API-compatible generator for agent inference
 Works with vLLM OpenAI-compatible server or any OpenAI-compatible API
 """
 from typing import List, Optional, AsyncIterator
+import asyncio
 import httpx
 import json
 
@@ -14,6 +15,22 @@ except Exception as e:
     print(f"Warning: transformers not available: {e}")
     _TRANSFORMERS_AVAILABLE = False
     AutoTokenizer = None
+
+
+CHAT_MAX_RETRIES = 6
+
+
+def is_retryable_http_error(exc: BaseException) -> bool:
+    """Transport errors, 408/409/429 and 5xx are worth re-sending; other 4xx (bad request,
+    context too long, auth) fail the same way every time, so retrying only re-bills the prompt."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status is None or status in (408, 409, 429) or status >= 500
+
+
+def _api_stop(stop_strings: Optional[List[str]]) -> List[str]:
+    """Stop strings for the server, so it stops generating (and billing) at the stop string
+    instead of only the client noticing it. OpenAI accepts at most 4."""
+    return [s for s in (stop_strings or []) if s][:4]
 
 
 class OpenAIAsyncGenerator:
@@ -49,9 +66,42 @@ class OpenAIAsyncGenerator:
         self.use_native_tools = use_native_tools
         self.client = httpx.AsyncClient(timeout=timeout)
         self._closed = False
+        self._unsupported_params: set = set()
 
         # Fetch tokenizer info from server
         self.tokenizer = None
+
+    # Params some servers reject: OpenAI reasoning models (gpt-5/6, o-series) want max_completion_tokens
+    # and refuse stop/temperature. Learned from the first 400 and applied to every later request.
+    _PARAM_FALLBACK = {"max_tokens": "max_completion_tokens", "stop": None, "temperature": None}
+
+    def _apply_param_fixes(self, request_data: dict) -> dict:
+        for p in self._unsupported_params:
+            if p in request_data:
+                value = request_data.pop(p)
+                if self._PARAM_FALLBACK[p]:
+                    request_data[self._PARAM_FALLBACK[p]] = value
+        return request_data
+
+    def _learn_unsupported_param(self, status_code: int, body) -> bool:
+        """True if the 400 was an unsupported param we can drop/rename, so the request is worth resending."""
+        if status_code != 400:
+            return False
+        try:
+            err = json.loads(body).get("error") or {}
+        except Exception:
+            return False
+        param = err.get("param")
+        if err.get("code") not in ("unsupported_parameter", "unsupported_value") or param not in self._PARAM_FALLBACK:
+            return False
+        # Already learned by a concurrent request: still resend, the fixed request no longer carries it.
+        # Terminates: each resend drops the rejected param, and there are only len(_PARAM_FALLBACK) of them.
+        if param in self._unsupported_params:
+            return True
+        self._unsupported_params.add(param)
+        print(f"[OpenAI API] Server rejects '{param}'; "
+              f"{'using ' + self._PARAM_FALLBACK[param] if self._PARAM_FALLBACK[param] else 'dropping it'} from now on")
+        return True
 
     async def _init_tokenizer(self):
         """Initialize tokenizer and resolve the server-side API model name."""
@@ -124,6 +174,7 @@ class OpenAIAsyncGenerator:
         prompt_text: str,
         max_tokens: int,
         temperature: float,
+        stop_strings: Optional[List[str]] = None,
     ) -> AsyncIterator[int]:
         """Fallback: use /chat/completions when /completions is not supported.
 
@@ -142,65 +193,71 @@ class OpenAIAsyncGenerator:
             "temperature": temperature,
             "max_tokens": max_tokens or 8192,
         }
+        if _api_stop(stop_strings):
+            request_data["stop"] = _api_stop(stop_strings)
         print(f"[OpenAI API / chat] model={self._api_model_name}, "
               f"messages={len(messages)}, max_tokens={request_data['max_tokens']}")
 
         # Accumulate streaming tool_call fragments keyed by index
         tool_call_accum: dict[int, dict] = {}
 
-        async with self.client.stream(
-            "POST",
-            f"{self.base_url}/chat/completions",
-            json=request_data,
-            headers={"Authorization": f"Bearer {self.api_key}"},
-        ) as response:
-            response.raise_for_status()
-            async for line in response.aiter_lines():
-                if not line.strip():
+        while True:
+            async with self.client.stream(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                json=self._apply_param_fixes(request_data),
+                headers={"Authorization": f"Bearer {self.api_key}"},
+            ) as response:
+                if response.status_code == 400 and self._learn_unsupported_param(400, await response.aread()):
                     continue
-                if line.startswith("data: "):
-                    data_str = line[6:]
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        data = json.loads(data_str)
-                        choice = (data.get("choices") or [{}])[0]
-                        delta = choice.get("delta", {})
-                        text = delta.get("content") or ""
-                        if text:
-                            for tok in self.tokenizer.encode(text, add_special_tokens=False):
-                                yield tok
-
-                        # Accumulate streaming tool_call fragments
-                        for tc_delta in delta.get("tool_calls") or []:
-                            idx = tc_delta.get("index", 0)
-                            if idx not in tool_call_accum:
-                                tool_call_accum[idx] = {
-                                    "type": "function",
-                                    "function": {"name": "", "arguments": ""}
-                                }
-                            fn = tc_delta.get("function") or {}
-                            tool_call_accum[idx]["function"]["name"] += fn.get("name") or ""
-                            tool_call_accum[idx]["function"]["arguments"] += fn.get("arguments") or ""
-
-                        finish = choice.get("finish_reason")
-                        if finish:
-                            # Emit accumulated tool calls as DeepSeek-format text tokens
-                            if tool_call_accum and finish == "tool_calls":
-                                tc_text = "<｜tool▁calls▁begin｜>"
-                                for tc in tool_call_accum.values():
-                                    name = tc["function"]["name"]
-                                    args = tc["function"]["arguments"]
-                                    tc_text += (
-                                        f"<｜tool▁call▁begin｜>function<｜tool▁sep｜>{name}\n"
-                                        f"```json\n{args}\n```<｜tool▁call▁end｜>"
-                                    )
-                                tc_text += "<｜tool▁calls▁end｜>"
-                                for tok in self.tokenizer.encode(tc_text, add_special_tokens=False):
-                                    yield tok
-                            break
-                    except json.JSONDecodeError:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.strip():
                         continue
+                    if line.startswith("data: "):
+                        data_str = line[6:]
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            data = json.loads(data_str)
+                            choice = (data.get("choices") or [{}])[0]
+                            delta = choice.get("delta", {})
+                            text = delta.get("content") or ""
+                            if text:
+                                for tok in self.tokenizer.encode(text, add_special_tokens=False):
+                                    yield tok
+
+                            # Accumulate streaming tool_call fragments
+                            for tc_delta in delta.get("tool_calls") or []:
+                                idx = tc_delta.get("index", 0)
+                                if idx not in tool_call_accum:
+                                    tool_call_accum[idx] = {
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""}
+                                    }
+                                fn = tc_delta.get("function") or {}
+                                tool_call_accum[idx]["function"]["name"] += fn.get("name") or ""
+                                tool_call_accum[idx]["function"]["arguments"] += fn.get("arguments") or ""
+
+                            finish = choice.get("finish_reason")
+                            if finish:
+                                # Emit accumulated tool calls as DeepSeek-format text tokens
+                                if tool_call_accum and finish == "tool_calls":
+                                    tc_text = "<｜tool▁calls▁begin｜>"
+                                    for tc in tool_call_accum.values():
+                                        name = tc["function"]["name"]
+                                        args = tc["function"]["arguments"]
+                                        tc_text += (
+                                            f"<｜tool▁call▁begin｜>function<｜tool▁sep｜>{name}\n"
+                                            f"```json\n{args}\n```<｜tool▁call▁end｜>"
+                                        )
+                                    tc_text += "<｜tool▁calls▁end｜>"
+                                    for tok in self.tokenizer.encode(tc_text, add_special_tokens=False):
+                                        yield tok
+                                break
+                        except json.JSONDecodeError:
+                            continue
+            break
 
     async def generate(
         self,
@@ -223,7 +280,7 @@ class OpenAIAsyncGenerator:
 
         # If we already know /completions is unsupported, go straight to chat path
         if getattr(self, "_force_chat_api", False):
-            async for tok in self._generate_via_chat(prompt_text, max_tok, temperature):
+            async for tok in self._generate_via_chat(prompt_text, max_tok, temperature, stop_strings):
                 yield tok
             return
 
@@ -236,6 +293,8 @@ class OpenAIAsyncGenerator:
         }
         if return_logprobs:
             request_data["logprobs"] = 1
+        if _api_stop(stop_strings):
+            request_data["stop"] = _api_stop(stop_strings)
         print(f"[OpenAI API] Request: model={self._api_model_name}, max_tokens={max_tok}")
 
         # Make streaming request; auto-retry via chat API if /completions unsupported
@@ -266,7 +325,7 @@ class OpenAIAsyncGenerator:
                         print(f"[OpenAI API] /completions not available (HTTP {response.status_code}), "
                               f"switching to /chat/completions permanently")
                         self._force_chat_api = True
-                        async for tok in self._generate_via_chat(prompt_text, max_tok, temperature):
+                        async for tok in self._generate_via_chat(prompt_text, max_tok, temperature, stop_strings):
                             yield tok
                         return
                     response.raise_for_status()
@@ -387,20 +446,29 @@ class OpenAIAsyncGenerator:
               f"messages={len(api_messages)}, tools={len(tools) if tools else 0}"
               f"{f', thinking_mode={thinking_mode}' if thinking_mode else ''}")
 
-        # Make request
-        try:
-            response = await self.client.post(
-                f"{self.base_url}/chat/completions",
-                json=request_data,
-                headers={"Authorization": f"Bearer {self.api_key}"}
-            )
-            response.raise_for_status()
-            return response.json()
-        except httpx.HTTPStatusError as e:
-            # Print detailed error for 400 Bad Request
-            print(f"[OpenAI Chat API] Error: {e.response.status_code} {e.response.reason_phrase}")
-            print(f"[OpenAI Chat API] Response body: {e.response.text}")
-            raise
+        # Make request. Retry transient failures with backoff: a dropped call otherwise fails the
+        # whole trajectory and throws away every round already paid for.
+        for attempt in range(1, CHAT_MAX_RETRIES + 1):
+            try:
+                response = await self.client.post(
+                    f"{self.base_url}/chat/completions",
+                    json=self._apply_param_fixes(request_data),
+                    headers={"Authorization": f"Bearer {self.api_key}"}
+                )
+                response.raise_for_status()
+                return response.json()
+            except (httpx.HTTPStatusError, httpx.TransportError) as e:
+                if isinstance(e, httpx.HTTPStatusError):
+                    # Print detailed error for 400 Bad Request
+                    print(f"[OpenAI Chat API] Error: {e.response.status_code} {e.response.reason_phrase}")
+                    print(f"[OpenAI Chat API] Response body: {e.response.text}")
+                    if self._learn_unsupported_param(e.response.status_code, e.response.text):
+                        continue
+                else:
+                    print(f"[OpenAI Chat API] Transport error: {e!r}")
+                if attempt == CHAT_MAX_RETRIES or not is_retryable_http_error(e):
+                    raise
+                await asyncio.sleep(min(2 ** attempt, 60))
 
     def shutdown(self) -> None:
         """Close the HTTP client"""

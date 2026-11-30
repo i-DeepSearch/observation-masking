@@ -3,6 +3,8 @@ from aiohttp import ClientSession
 from typing import AsyncIterator, Any, Dict, List, Union
 import time,json,html
 import asyncio
+import hashlib
+import sqlite3
 import requests
 import contextvars
 import inspect
@@ -363,6 +365,64 @@ class LocalServiceBrowserBackend:
             session=session,
         )
 
+class _SerperCache:
+    """Pay for each distinct Serper request once: a sqlite cache shared by all workers and reruns,
+    plus de-duplication of identical requests that are in flight at the same time.
+    SERPER_CACHE_PATH="" turns the disk cache off."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._conn, self._pid = None, None
+        self._inflight: Dict[str, asyncio.Future] = {}
+
+    def _db(self):
+        if self._conn is None or self._pid != os.getpid():  # one connection per (forked) process
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            self._conn = sqlite3.connect(self.path, timeout=60, check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, ts REAL)")
+            self._pid = os.getpid()
+        return self._conn
+
+    async def post(self, session: ClientSession, url: str, payload: dict, headers: dict,
+                   cacheable, error_label: str) -> dict:
+        key = hashlib.sha256(json.dumps([url, payload], sort_keys=True).encode()).hexdigest()
+        if self.path:
+            row = self._db().execute("SELECT value FROM cache WHERE key=?", (key,)).fetchone()
+            if row:
+                return json.loads(row[0])
+        loop = asyncio.get_running_loop()
+        fut = self._inflight.get(key)
+        if fut is not None and fut.get_loop() is loop:
+            return await asyncio.shield(fut)
+        fut = self._inflight[key] = loop.create_future()
+        try:
+            async with session.post(url, json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    raise BackendError(f"{error_label} error {resp.status}: {await resp.text()}")
+                data = await resp.json()
+            if self.path and data and cacheable(data):
+                with self._db() as conn:
+                    conn.execute("INSERT OR REPLACE INTO cache VALUES (?, ?, ?)",
+                                 (key, json.dumps(data, ensure_ascii=False), time.time()))
+            fut.set_result(data)
+            return data
+        except asyncio.CancelledError:
+            fut.cancel()
+            raise
+        except Exception as e:
+            fut.set_exception(e)
+            fut.exception()  # mark retrieved: no "never retrieved" warning when nobody else waited
+            raise
+        finally:
+            if self._inflight.get(key) is fut:
+                del self._inflight[key]
+
+
+_SERPER_CACHE = _SerperCache(os.getenv(
+    "SERPER_CACHE_PATH", os.path.expanduser("~/.cache/observation-masking/serper_cache.sqlite")))
+
+
 class SerperServiceBrowserBackend:
     """Browser backend using Serper API for search and scraping."""
     source = "web"
@@ -371,6 +431,7 @@ class SerperServiceBrowserBackend:
         self.api_key = os.getenv("SERPER_API_KEY")
         self.search_url = "https://google.serper.dev/search"
         self.scrape_url = "https://scrape.serper.dev/"
+        self.cache = _SERPER_CACHE
 
     # Maps Unicode block ranges → (gl country code, hl language code)
     # Order matters: more specific scripts first (Kana before CJK, Hangul before CJK)
@@ -431,12 +492,8 @@ class SerperServiceBrowserBackend:
             "Content-Type": "application/json"
         }
 
-        async with session.post(self.search_url, json=payload, headers=headers) as resp:
-            if resp.status != 200:
-                raise BackendError(
-                    f"Search error {resp.status}: {await resp.text()}"
-                )
-            data = await resp.json()
+        data = await self.cache.post(session, self.search_url, payload, headers,
+                                     cacheable=lambda d: "organic" in d, error_label="Search")
 
         results = data.get("organic", [])
         if not results:
@@ -468,8 +525,8 @@ class SerperServiceBrowserBackend:
             # Create a title with all query names
             title_str = " | ".join(query_list)
 
-        # Execute searches in parallel
-        tasks = [self._search_single(q, topn, session) for q in query_list]
+        # Execute searches in parallel (identical queries in one batch are sent once)
+        tasks = [self._search_single(q, topn, session) for q in dict.fromkeys(query_list)]
         all_results = await asyncio.gather(*tasks)
 
         # Merge all results
@@ -516,12 +573,8 @@ class SerperServiceBrowserBackend:
             "Content-Type": "application/json"
         }
 
-        async with session.post(self.scrape_url, json=payload, headers=headers) as resp:
-            if resp.status != 200:
-                raise BackendError(
-                    f"Fetch error {resp.status}: {await resp.text()}"
-                )
-            data = await resp.json()
+        data = await self.cache.post(session, self.scrape_url, payload, headers,
+                                     cacheable=lambda d: bool(d.get("text")), error_label="Fetch")
 
         # Sanitize the response data to remove any None keys
         data = sanitize_dict_keys(data)
